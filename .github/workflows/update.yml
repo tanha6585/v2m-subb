@@ -1,1 +1,56 @@
+name: Update Verified Servers
+
+on:
+  schedule:
+    - cron: '0 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  collect-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Python dependencies
+        run: |
+          pip install --upgrade pip
+          pip install "requests[socks]" beautifulsoup4 playwright
+          playwright install --with-deps chromium
+
+      - name: Download Xray-core
+        run: |
+          curl -fsSL -L https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip -o xray.zip
+          unzip -o xray.zip xray
+          chmod +x xray
+          rm -f xray.zip
+          ./xray version
+
+      - name: Run collector and verifier
+        env:
+          XRAY_BIN: ./xray
+        run: |
+          python collector.py
+
+      - name: Commit and push updated subscription
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add sub.txt sub_plain.txt status.json
+          if ! git diff --staged --quiet; then
+            git commit -m "Update verified servers ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+            git push
+          else
+            echo "No changes to commit."
+          fi
 
