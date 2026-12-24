@@ -4,6 +4,7 @@ import json
 import os
 import queue
 import re
+import socket
 import subprocess
 import tempfile
 import time
@@ -20,8 +21,8 @@ MAX_CHANNELS = 60
 MAX_SUB_URLS = 40
 MAX_CONFIGS_TO_TEST = 240
 TOP_SERVERS_LIMIT = 30
-WORKERS = 14
-HOURS_WINDOW = 24
+WORKERS = 12
+HOURS_WINDOW = 36
 
 BROWSER_HEADERS = {
     "User-Agent": (
@@ -90,7 +91,6 @@ def fetch_donor_channels() -> list[str]:
     channels: set[str] = set()
     log(f"Fetching donors page: {DONORS_URL}")
 
-    # Attempt 1: fast HTTP request
     try:
         resp = requests.get(DONORS_URL, headers=BROWSER_HEADERS, timeout=20)
         if resp.ok:
@@ -101,7 +101,6 @@ def fetch_donor_channels() -> list[str]:
     except Exception as e:
         log(f"Direct HTTP fetch failed: {e}")
 
-    # Attempt 2: Playwright headless browser if JS-rendered
     if len(channels) < 3:
         log("Few/no channels in static HTML; rendering page with Playwright...")
         try:
@@ -139,7 +138,10 @@ def clean_uri(uri: str) -> str:
 
 def is_candidate_sub_url(url: str) -> bool:
     url_l = url.lower()
-    if any(ext in url_l for ext in (".png", ".jpg", ".jpeg", ".gif", ".mp4", ".apk", ".zip", ".exe", ".pdf", ".css", ".js")):
+    if any(
+        ext in url_l
+        for ext in (".png", ".jpg", ".jpeg", ".gif", ".mp4", ".apk", ".zip", ".exe", ".pdf", ".css", ".js")
+    ):
         return False
     host = urlparse(url).netloc.lower()
     if not host:
@@ -234,21 +236,9 @@ def fetch_configs_from_sub_url(url: str) -> list[str]:
     return found
 
 
-def detect_flat_vless() -> bool:
-    test_cfg = {
-        "inbounds": [{"port": 19999, "listen": "127.0.0.1", "protocol": "socks"}],
-        "outbounds": [{
-            "protocol": "vless",
-            "settings": {
-                "address": "1.1.1.1",
-                "port": 443,
-                "id": "00000000-0000-0000-0000-000000000000",
-                "encryption": "none",
-            },
-        }],
-    }
+def xray_accepts_config(cfg: dict) -> bool:
     with tempfile.NamedTemporaryFile("w", suffix=".json", delete=False) as tf:
-        json.dump(test_cfg, tf)
+        json.dump(cfg, tf)
         path = tf.name
     try:
         res = subprocess.run(
@@ -259,53 +249,132 @@ def detect_flat_vless() -> bool:
         )
         return res.returncode == 0
     except Exception:
-        return True
+        return False
     finally:
         if os.path.exists(path):
             os.remove(path)
+
+
+def detect_xray_schema() -> dict[str, bool]:
+    base_in = [{"port": 19999, "listen": "127.0.0.1", "protocol": "socks"}]
+    flat_vless = xray_accepts_config({
+        "inbounds": base_in,
+        "outbounds": [{
+            "protocol": "vless",
+            "settings": {
+                "address": "1.1.1.1",
+                "port": 443,
+                "id": "00000000-0000-0000-0000-000000000000",
+                "encryption": "none",
+            },
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "example.com"}},
+        }],
+    })
+    flat_vmess = xray_accepts_config({
+        "inbounds": base_in,
+        "outbounds": [{
+            "protocol": "vmess",
+            "settings": {
+                "address": "1.1.1.1",
+                "port": 443,
+                "id": "00000000-0000-0000-0000-000000000000",
+                "security": "auto",
+            },
+        }],
+    })
+    flat_trojan = xray_accepts_config({
+        "inbounds": base_in,
+        "outbounds": [{
+            "protocol": "trojan",
+            "settings": {
+                "address": "1.1.1.1",
+                "port": 443,
+                "password": "test",
+            },
+            "streamSettings": {"network": "tcp", "security": "tls", "tlsSettings": {"serverName": "example.com"}},
+        }],
+    })
+    flat_ss = xray_accepts_config({
+        "inbounds": base_in,
+        "outbounds": [{
+            "protocol": "shadowsocks",
+            "settings": {
+                "address": "1.1.1.1",
+                "port": 443,
+                "method": "aes-128-gcm",
+                "password": "test",
+            },
+        }],
+    })
+    return {
+        "vless": flat_vless,
+        "vmess": flat_vmess,
+        "trojan": flat_trojan,
+        "ss": flat_ss,
+    }
 
 
 def build_stream_settings(params: dict[str, str], host_fallback: str) -> dict:
     net = (params.get("type") or params.get("net") or "tcp").lower()
     if net == "splithttp":
         net = "xhttp"
+    elif net == "raw":
+        net = "tcp"
+    if net in ("h2", "http", "quic"):
+        return {}
+
     security = (params.get("security") or params.get("tls") or "none").lower()
-    if security == "true":
+    if security in ("true", "1"):
         security = "tls"
+    elif security in ("false", "0", ""):
+        security = "none"
 
     stream: dict = {"network": net, "security": security}
     sni = params.get("sni") or params.get("host") or host_fallback
-    fp = params.get("fp") or "chrome"
+    fp = (params.get("fp") or "chrome").lower()
+    if fp not in ("chrome", "firefox", "safari", "randomized", "random"):
+        fp = "chrome"
 
     if security == "tls":
         tls_settings: dict = {
             "serverName": sni,
             "fingerprint": fp,
-            "allowInsecure": params.get("allowInsecure") in ("1", "true")
-            or params.get("insecure") in ("1", "true"),
         }
         alpn = params.get("alpn")
         if alpn:
-            tls_settings["alpn"] = [x.strip() for x in alpn.split(",") if x.strip()]
+            alpn_list = [x.strip() for x in alpn.split(",") if x.strip()]
+            if alpn_list:
+                tls_settings["alpn"] = alpn_list
+        pcs = params.get("pcs") or params.get("pinSHA256")
+        if pcs:
+            tls_settings["pinnedPeerCertSha256"] = pcs
+        vcn = params.get("vcn")
+        if vcn:
+            tls_settings["verifyPeerCertByName"] = vcn
         stream["tlsSettings"] = tls_settings
+
     elif security == "reality":
         pbk = params.get("pbk", "")
         if not pbk:
             return {}
-        stream["realitySettings"] = {
+        reality_settings: dict = {
             "serverName": sni,
             "fingerprint": fp,
             "publicKey": pbk,
             "shortId": params.get("sid", ""),
-            "spiderX": params.get("spx", "/"),
         }
+        spx = params.get("spx")
+        if spx:
+            reality_settings["spiderX"] = spx
+        stream["realitySettings"] = reality_settings
 
-    path = params.get("path", "/")
+    path = params.get("path") or "/"
     req_host = params.get("host", "")
 
     if net == "ws":
         ws: dict = {"path": path}
         if req_host:
+            ws["host"] = req_host
             ws["headers"] = {"Host": req_host}
         stream["wsSettings"] = ws
     elif net == "grpc":
@@ -326,7 +395,7 @@ def build_stream_settings(params: dict[str, str], host_fallback: str) -> dict:
             xh["mode"] = params["mode"]
         stream["xhttpSettings"] = xh
     elif net == "tcp" and params.get("headerType") == "http":
-        tcp_http: dict = {
+        stream["tcpSettings"] = {
             "header": {
                 "type": "http",
                 "request": {
@@ -335,12 +404,11 @@ def build_stream_settings(params: dict[str, str], host_fallback: str) -> dict:
                 },
             }
         }
-        stream["tcpSettings"] = tcp_http
 
     return stream
 
 
-def uri_to_outbound_and_key(uri: str, use_flat_vless: bool) -> tuple[dict | None, str | None]:
+def uri_to_outbound_and_key(uri: str, flat_map: dict[str, bool]) -> tuple[dict | None, str | None]:
     try:
         lower = uri.lower()
         if lower.startswith("vless://"):
@@ -355,9 +423,15 @@ def uri_to_outbound_and_key(uri: str, use_flat_vless: bool) -> tuple[dict | None
             if not stream:
                 return None, None
             encryption = qs.get("encryption") or "none"
+            # New Xray rejects unencrypted VLESS to public IPs
+            if stream.get("security") == "none" and encryption == "none":
+                return None, None
             flow = qs.get("flow") or ""
-            if use_flat_vless:
-                settings = {
+            if flow and (stream.get("network") != "tcp" or stream.get("security") not in ("tls", "reality")):
+                flow = ""
+
+            if flat_map.get("vless", True):
+                settings: dict = {
                     "address": host,
                     "port": port,
                     "id": uuid,
@@ -366,19 +440,17 @@ def uri_to_outbound_and_key(uri: str, use_flat_vless: bool) -> tuple[dict | None
                 if flow:
                     settings["flow"] = flow
             else:
-                user_obj = {"id": uuid, "encryption": encryption}
+                user_obj: dict = {"id": uuid, "encryption": encryption}
                 if flow:
                     user_obj["flow"] = flow
-                settings = {
-                    "vnext": [{"address": host, "port": port, "users": [user_obj]}]
-                }
-            outbound = {
+                settings = {"vnext": [{"address": host, "port": port, "users": [user_obj]}]}
+
+            return {
                 "tag": "proxy",
                 "protocol": "vless",
                 "settings": settings,
                 "streamSettings": stream,
-            }
-            return outbound, f"vless|{host}|{port}|{uuid}"
+            }, f"vless|{host}|{port}|{uuid}"
 
         if lower.startswith("trojan://"):
             p = urlparse(uri)
@@ -391,17 +463,20 @@ def uri_to_outbound_and_key(uri: str, use_flat_vless: bool) -> tuple[dict | None
             if "security" not in qs:
                 qs["security"] = "tls"
             stream = build_stream_settings(qs, host)
-            if not stream:
+            if not stream or stream.get("security") == "none":
                 return None, None
-            outbound = {
+
+            if flat_map.get("trojan", True):
+                settings = {"address": host, "port": port, "password": password}
+            else:
+                settings = {"servers": [{"address": host, "port": port, "password": password}]}
+
+            return {
                 "tag": "proxy",
                 "protocol": "trojan",
-                "settings": {
-                    "servers": [{"address": host, "port": port, "password": password}]
-                },
+                "settings": settings,
                 "streamSettings": stream,
-            }
-            return outbound, f"trojan|{host}|{port}|{password}"
+            }, f"trojan|{host}|{port}|{password}"
 
         if lower.startswith("vmess://"):
             raw = uri[8:].split("#", 1)[0]
@@ -427,23 +502,30 @@ def uri_to_outbound_and_key(uri: str, use_flat_vless: bool) -> tuple[dict | None
             stream = build_stream_settings(params, host)
             if not stream:
                 return None, None
-            outbound = {
-                "tag": "proxy",
-                "protocol": "vmess",
-                "settings": {
+            scy = str(j.get("scy") or "auto")
+
+            if flat_map.get("vmess", True):
+                settings = {
+                    "address": host,
+                    "port": port,
+                    "id": uuid,
+                    "security": scy,
+                }
+            else:
+                settings = {
                     "vnext": [{
                         "address": host,
                         "port": port,
-                        "users": [{
-                            "id": uuid,
-                            "alterId": int(j.get("aid") or 0),
-                            "security": str(j.get("scy") or "auto"),
-                        }],
+                        "users": [{"id": uuid, "alterId": int(j.get("aid") or 0), "security": scy}],
                     }]
-                },
+                }
+
+            return {
+                "tag": "proxy",
+                "protocol": "vmess",
+                "settings": settings,
                 "streamSettings": stream,
-            }
-            return outbound, f"vmess|{host}|{port}|{uuid}"
+            }, f"vmess|{host}|{port}|{uuid}"
 
         if lower.startswith("ss://"):
             body = uri[5:].split("#", 1)[0].split("?", 1)[0]
@@ -464,19 +546,29 @@ def uri_to_outbound_and_key(uri: str, use_flat_vless: bool) -> tuple[dict | None
             host, port = p.hostname, p.port
             if not (method and password and host and port):
                 return None, None
-            outbound = {
-                "tag": "proxy",
-                "protocol": "shadowsocks",
-                "settings": {
+
+            if flat_map.get("ss", True):
+                settings = {
+                    "address": host,
+                    "port": port,
+                    "method": method,
+                    "password": password,
+                }
+            else:
+                settings = {
                     "servers": [{
                         "address": host,
                         "port": port,
                         "method": method,
                         "password": password,
                     }]
-                },
-            }
-            return outbound, f"ss|{host}|{port}|{method}|{password}"
+                }
+
+            return {
+                "tag": "proxy",
+                "protocol": "shadowsocks",
+                "settings": settings,
+            }, f"ss|{host}|{port}|{method}|{password}"
     except Exception:
         return None, None
     return None, None
@@ -498,17 +590,30 @@ def rename_config(uri: str, label: str) -> str:
     return f"{base}#{quote(label)}"
 
 
+def wait_for_port(port: int, proc: subprocess.Popen, timeout: float = 1.8) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if proc.poll() is not None:
+            return False
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.15):
+                return True
+        except OSError:
+            time.sleep(0.08)
+    return False
+
+
 def test_single_config(
     uri: str,
     outbound: dict,
     port_pool: queue.Queue,
-) -> dict | None:
+) -> dict:
     port = port_pool.get()
     cfg_path = ""
     proc = None
     try:
         xray_cfg = {
-            "log": {"loglevel": "none"},
+            "log": {"loglevel": "error"},
             "inbounds": [{
                 "listen": "127.0.0.1",
                 "port": port,
@@ -523,12 +628,20 @@ def test_single_config(
 
         proc = subprocess.Popen(
             [XRAY_BIN, "run", "-c", cfg_path],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
         )
-        time.sleep(0.45)
-        if proc.poll() is not None:
-            return None
+
+        if not wait_for_port(port, proc, timeout=1.8):
+            err_msg = ""
+            if proc.poll() is not None:
+                _, stderr = proc.communicate(timeout=1)
+                err_msg = (stderr or "").strip().splitlines()[-1:]
+                err_msg = err_msg[0] if err_msg else f"xray exit {proc.returncode}"
+            else:
+                err_msg = "xray port timeout"
+            return {"ok": False, "stage": "xray_start", "error": err_msg[:180]}
 
         proxies = {
             "http": f"socks5h://127.0.0.1:{port}",
@@ -536,47 +649,70 @@ def test_single_config(
         }
 
         # Step 1: Real connectivity + ping test via Cloudflare
-        t0 = time.monotonic()
-        r_cf = requests.get(
+        ping_ms = None
+        last_err = ""
+        for probe_url in (
             "https://cp.cloudflare.com/generate_204",
-            proxies=proxies,
-            timeout=6,
-            headers=BROWSER_HEADERS,
-        )
-        ping_ms = int((time.monotonic() - t0) * 1000)
-        if r_cf.status_code not in (200, 204):
-            return None
+            "http://cp.cloudflare.com/generate_204",
+        ):
+            try:
+                t0 = time.monotonic()
+                r_cf = requests.get(
+                    probe_url,
+                    proxies=proxies,
+                    timeout=7,
+                    headers=BROWSER_HEADERS,
+                )
+                if r_cf.status_code in (200, 204):
+                    ping_ms = int((time.monotonic() - t0) * 1000)
+                    break
+                last_err = f"cf status {r_cf.status_code}"
+            except Exception as e:
+                last_err = str(e)[:180]
 
-        # Step 2: Verify Instagram opens through this server
+        if ping_ms is None:
+            return {"ok": False, "stage": "cf_ping", "error": last_err}
+
+        # Step 2: Verify Instagram is reachable through this server
         ig_ok = False
-        try:
-            r_ig = requests.get(
-                "https://www.instagram.com/accounts/login/",
-                proxies=proxies,
-                timeout=8,
-                allow_redirects=True,
-                headers=BROWSER_HEADERS,
-            )
-            body_l = r_ig.text[:6000].lower()
-            if r_ig.status_code in (200, 301, 302) and (
-                "instagram" in body_l or "instagram.com" in r_ig.url.lower()
-            ):
-                ig_ok = True
-        except Exception:
-            ig_ok = False
+        for ig_url in (
+            "https://www.instagram.com/accounts/login/",
+            "https://www.instagram.com/robots.txt",
+        ):
+            try:
+                r_ig = requests.get(
+                    ig_url,
+                    proxies=proxies,
+                    timeout=9,
+                    allow_redirects=True,
+                    headers=BROWSER_HEADERS,
+                )
+                hdr_keys = " ".join(k.lower() for k in r_ig.headers.keys())
+                body_l = r_ig.text[:5000].lower()
+                if r_ig.status_code < 500 and (
+                    "instagram" in body_l
+                    or "instagram.com" in r_ig.url.lower()
+                    or "x-ig-" in hdr_keys
+                    or "ig_did" in r_ig.headers.get("set-cookie", "").lower()
+                ):
+                    ig_ok = True
+                    break
+            except Exception:
+                continue
 
         return {
+            "ok": True,
             "uri": uri,
             "ping_ms": ping_ms,
             "ig_ok": ig_ok,
         }
-    except Exception:
-        return None
+    except Exception as e:
+        return {"ok": False, "stage": "exception", "error": str(e)[:180]}
     finally:
         if proc is not None:
             try:
                 proc.terminate()
-                proc.wait(timeout=2)
+                proc.wait(timeout=1.5)
             except Exception:
                 try:
                     proc.kill()
@@ -591,8 +727,8 @@ def test_single_config(
 
 
 def main() -> None:
-    use_flat_vless = detect_flat_vless()
-    log(f"Xray flat VLESS mode: {use_flat_vless}")
+    flat_map = detect_xray_schema()
+    log(f"Xray flat schema support: {flat_map}")
 
     channels = fetch_donor_channels()
     cutoff_utc = datetime.now(timezone.utc) - timedelta(hours=HOURS_WINDOW)
@@ -611,7 +747,7 @@ def main() -> None:
 
     unique_sub_urls = list(dict.fromkeys(candidate_sub_urls))[:MAX_SUB_URLS]
     log(
-        f"Scraped today's posts: {len(raw_configs)} direct configs, "
+        f"Scraped recent posts: {len(raw_configs)} direct configs, "
         f"{len(unique_sub_urls)} candidate subscription URLs."
     )
 
@@ -621,11 +757,10 @@ def main() -> None:
             for fut in as_completed(futures):
                 raw_configs.extend(fut.result())
 
-    # Deduplicate and build testable outbounds
     seen_keys: set[str] = set()
     test_queue: list[tuple[str, dict]] = []
     for uri in raw_configs:
-        outbound, key = uri_to_outbound_and_key(uri, use_flat_vless)
+        outbound, key = uri_to_outbound_and_key(uri, flat_map)
         if outbound and key and key not in seen_keys:
             seen_keys.add(key)
             test_queue.append((uri, outbound))
@@ -639,6 +774,9 @@ def main() -> None:
         port_pool.put(p)
 
     results: list[dict] = []
+    fail_counts = {"xray_start": 0, "cf_ping": 0, "exception": 0}
+    sample_errors: list[str] = []
+
     with ThreadPoolExecutor(max_workers=WORKERS) as ex:
         futures = [
             ex.submit(test_single_config, uri, outbound, port_pool)
@@ -646,8 +784,14 @@ def main() -> None:
         ]
         for fut in as_completed(futures):
             res = fut.result()
-            if res:
+            if res.get("ok"):
                 results.append(res)
+            else:
+                stage = res.get("stage", "exception")
+                fail_counts[stage] = fail_counts.get(stage, 0) + 1
+                err = f"{stage}: {res.get('error', '')}"
+                if len(sample_errors) < 5 and err not in sample_errors:
+                    sample_errors.append(err)
 
     ig_verified = sorted(
         [r for r in results if r["ig_ok"]],
@@ -660,7 +804,7 @@ def main() -> None:
 
     log(
         f"Test finished: {len(ig_verified)} passed Ping+Instagram, "
-        f"{len(ping_only)} passed Ping only."
+        f"{len(ping_only)} passed Ping only, fails={fail_counts}"
     )
 
     selected = ig_verified[:TOP_SERVERS_LIMIT]
@@ -683,7 +827,7 @@ def main() -> None:
             f.write(b64_text)
         log(f"Saved {len(final_uris)} verified servers to sub.txt.")
     else:
-        log("Warning: 0 working servers found in this run; keeping previous sub.txt if present.")
+        log("Warning: 0 working servers found; keeping previous sub.txt if present.")
         if not os.path.exists("sub.txt"):
             with open("sub.txt", "w", encoding="utf-8") as f:
                 f.write("")
@@ -692,12 +836,16 @@ def main() -> None:
 
     status = {
         "updated_utc": datetime.now(timezone.utc).isoformat(),
+        "flat_schema": flat_map,
         "channels_checked": len(channels),
         "configs_tested": len(test_queue),
         "ig_verified_count": len(ig_verified),
+        "ping_only_count": len(ping_only),
         "saved_count": len(final_uris),
         "fallback_used": used_fallback,
         "best_ping_ms": selected[0]["ping_ms"] if selected else None,
+        "fail_counts": fail_counts,
+        "sample_errors": sample_errors,
     }
     with open("status.json", "w", encoding="utf-8") as f:
         json.dump(status, f, indent=2)
@@ -705,4 +853,3 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
-
