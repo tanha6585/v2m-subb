@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-12-31T02:11:31.513991+00:00",
+  "updated_utc": "2026-12-31T10:14:19.497056+00:00",
   "flat_schema": {
     "vless": true,
     "vmess": true,
@@ -8,17 +8,18 @@
   },
   "channels_checked": 21,
   "configs_tested": 240,
-  "ig_verified_count": 160,
-  "ping_only_count": 2,
+  "ig_verified_count": 107,
+  "ping_only_count": 10,
   "saved_count": 30,
   "fallback_used": false,
-  "best_ping_ms": 38,
+  "best_ping_ms": 104,
   "fail_counts": {
     "xray_start": 0,
-    "cf_ping": 78,
+    "cf_ping": 123,
     "exception": 0
   },
   "sample_errors": [
+    "cf_ping: cf status 403",
     "cf_ping: ('Connection aborted.', RemoteDisconnected('Remote end closed connection without response'))",
     "cf_ping: ('Connection aborted.', ConnectionResetError(104, 'Connection reset by peer'))",
     "cf_ping: SOCKSHTTPConnectionPool(host='cp.cloudflare.com', port=80): Read timed out. (read timeout=7)"
