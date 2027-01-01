@@ -1,5 +1,5 @@
 {
-  "updated_utc": "2026-12-31T18:26:28.524545+00:00",
+  "updated_utc": "2027-01-01T00:00:49.711143+00:00",
   "flat_schema": {
     "vless": true,
     "vmess": true,
@@ -8,14 +8,14 @@
   },
   "channels_checked": 21,
   "configs_tested": 240,
-  "ig_verified_count": 56,
-  "ping_only_count": 3,
+  "ig_verified_count": 99,
+  "ping_only_count": 1,
   "saved_count": 30,
   "fallback_used": false,
-  "best_ping_ms": 87,
+  "best_ping_ms": 48,
   "fail_counts": {
     "xray_start": 0,
-    "cf_ping": 181,
+    "cf_ping": 140,
     "exception": 0
   },
   "sample_errors": [
